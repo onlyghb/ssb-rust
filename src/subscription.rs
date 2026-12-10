@@ -69,28 +69,46 @@ pub fn parse_body(body: &str) -> Result<SubscriptionResult> {
     }
     if let Ok(v) = serde_json::from_str::<Value>(text) {
         if let Some(outbounds) = v["outbounds"].as_array() {
-            let nodes: Vec<Node> = outbounds
-                .iter()
-                .filter(|o| {
-                    let typ = string(o, "type");
-                    !typ.is_empty()
-                        && !string(o, "tag").is_empty()
-                        && !["selector", "urltest", "direct", "block", "dns"]
-                            .contains(&typ.as_str())
-                })
-                .map(|o| Node {
-                    tag: string(o, "tag"),
-                    raw: String::new(),
-                    outbound: o.clone(),
-                })
-                .collect();
+            // A provider controls this JSON, and the core runs privileged:
+            // import proxy protocols only, without local-resource fields.
+            let mut nodes = vec![];
+            let mut warnings = vec![];
+            for o in outbounds {
+                let typ = string(o, "type");
+                let tag = string(o, "tag");
+                if typ.is_empty()
+                    || tag.is_empty()
+                    || ["selector", "urltest", "direct", "block", "dns"].contains(&typ.as_str())
+                {
+                    continue;
+                }
+                match link::sanitize(o) {
+                    Ok((outbound, removed)) => {
+                        if !removed.is_empty() {
+                            warnings.push(format!(
+                                "{tag}: 已移除引用本机资源的字段 {}",
+                                removed.join(", ")
+                            ));
+                        }
+                        nodes.push(Node {
+                            tag,
+                            raw: String::new(),
+                            outbound,
+                        });
+                    }
+                    Err(e) => warnings.push(format!("{tag}: {e}")),
+                }
+            }
             if !nodes.is_empty() {
                 return Ok(SubscriptionResult {
                     nodes,
                     format: "sing-box".into(),
                     userinfo: None,
-                    warnings: vec![],
+                    warnings,
                 });
+            }
+            if !warnings.is_empty() {
+                bail!("订阅中没有可导入的节点：{}", warnings.join("；"));
             }
         }
     }
@@ -199,7 +217,9 @@ pub fn convert_clash(p: &Value) -> Result<Node> {
                         }
                     }
                 }
-                _ => {}
+                "" => {}
+                // Dropping the plugin would leave a node that silently fails.
+                other => bail!("sing-box 不支持插件 {other}"),
             }
             put(&mut o, "plugin_opts", parts.join(";"));
         }
@@ -321,4 +341,30 @@ pub fn human_bytes(n: i64) -> String {
         }
     }
     format!("{n:.1} {unit}")
+}
+/// Renders a stored RFC 3339 timestamp in local time, `MM-DD HH:MM` or with
+/// the year; unparsable text is shown as is.
+pub fn local_time(rfc3339: &str, with_year: bool) -> String {
+    chrono::DateTime::parse_from_rfc3339(rfc3339)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format(if with_year {
+                    "%Y-%m-%d %H:%M"
+                } else {
+                    "%m-%d %H:%M"
+                })
+                .to_string()
+        })
+        .unwrap_or_else(|_| rfc3339.into())
+}
+/// Local expiry date and whole days left, for a `subscription-userinfo` expire.
+pub fn expiry(expire: i64) -> Option<(String, i64)> {
+    let at = chrono::DateTime::from_timestamp(expire, 0).filter(|_| expire > 0)?;
+    let days = (at - chrono::Utc::now()).num_days();
+    Some((
+        at.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d")
+            .to_string(),
+        days,
+    ))
 }

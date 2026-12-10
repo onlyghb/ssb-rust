@@ -1,5 +1,6 @@
-//! Share links to sing-box outbound objects. Unknown outbound fields from JSON
-//! subscriptions are kept verbatim by the subscription module.
+//! Share links to sing-box outbound objects. Outbounds from JSON subscriptions
+//! keep unknown fields, but pass [`sanitize`] first: proxy types only, and no
+//! fields that reference local files, programs or network namespaces.
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose as b64, Engine};
 use percent_encoding::percent_decode_str;
@@ -343,12 +344,17 @@ fn parse_ss(body: &str) -> Result<Node> {
     o["password"] = password.into();
     if let Some((_, plugin)) = u.query_pairs().find(|(k, _)| k == "plugin") {
         let (name, opts) = plugin.split_once(';').unwrap_or((&plugin, ""));
-        o["plugin"] = if name == "simple-obfs" {
+        let name = if name == "simple-obfs" {
             "obfs-local"
         } else {
             name
+        };
+        // sing-box implements only these two SIP003 plugins; any other name
+        // fails `sing-box check` and would block the whole configuration.
+        if !matches!(name, "obfs-local" | "v2ray-plugin") {
+            bail!("sing-box 不支持 SIP003 插件 {name}");
         }
-        .into();
+        o["plugin"] = name.into();
         put(&mut o, "plugin_opts", opts);
     }
     Ok(Node {
@@ -429,6 +435,72 @@ pub fn risk(o: &Value) -> Option<&'static str> {
         _ => false,
     };
     plain.then_some("未加密，内容与目标对链路可见")
+}
+
+/// Outbound types accepted from untrusted input (sing-box JSON subscriptions,
+/// stored state). The core runs as root/Administrator for TUN, so types that
+/// start local programs (`tor`) or read local key files (`ssh`) are refused.
+pub const OUTBOUND_TYPES: &[&str] = &[
+    "shadowsocks",
+    "vmess",
+    "vless",
+    "trojan",
+    "hysteria",
+    "hysteria2",
+    "tuic",
+    "anytls",
+    "shadowtls",
+    "socks",
+    "http",
+    "naive",
+];
+
+/// Makes an outbound safe to hand to the core: a proxy protocol from
+/// [`OUTBOUND_TYPES`], without fields that point sing-box at local files,
+/// programs or network namespaces (`*_path`, `netns`, ...). Returns the cleaned
+/// outbound and the dotted paths of the removed fields.
+pub fn sanitize(o: &Value) -> Result<(Value, Vec<String>)> {
+    let typ = string(o, "type");
+    if !OUTBOUND_TYPES.contains(&typ.as_str()) {
+        bail!("不支持的出站类型 {typ}（只导入代理协议）");
+    }
+    let mut clean = o.clone();
+    let mut removed = vec![];
+    strip_local(&mut clean, "", &mut removed);
+    Ok((clean, removed))
+}
+fn strip_local(v: &mut Value, at: &str, removed: &mut Vec<String>) {
+    let join = |k: &str| {
+        if at.is_empty() {
+            k.to_string()
+        } else {
+            format!("{at}.{k}")
+        }
+    };
+    match v {
+        Value::Object(map) => {
+            map.retain(|k, _| {
+                let local = k.ends_with("_path")
+                    || matches!(
+                        k.as_str(),
+                        "netns" | "data_directory" | "extra_args" | "torrc"
+                    );
+                if local {
+                    removed.push(join(k));
+                }
+                !local
+            });
+            for (k, child) in map.iter_mut() {
+                strip_local(child, &join(k), removed);
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                strip_local(item, &format!("{at}[{i}]"), removed);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub fn parse_mixed(text: &str) -> (Vec<Node>, Vec<String>) {

@@ -1,11 +1,12 @@
 //! sing-box 1.14 configuration. Keep API services and explicit HTTP clients;
 //! clash_api and implicit download clients are deliberately not used.
 use crate::{
-    platform,
+    link, platform,
     profile::{split_listen, Dirs, Settings, State},
 };
 use anyhow::Result;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 pub const DASHBOARD_URL: &str =
     "https://github.com/SagerNet/sing-box-dashboard/archive/refs/heads/gh-pages.zip";
@@ -93,6 +94,17 @@ pub fn build_for(st: &State, d: &Dirs, host_ipv6: bool, linux: bool) -> Result<V
     )
 }
 pub fn build_host(st: &State, d: &Dirs, host: Host) -> Result<Value> {
+    build_filtered(st, d, host, &HashSet::new())
+}
+/// Renders without the nodes in `exclude` (tags as `State::all_nodes` reports
+/// them). Every node also passes `link::sanitize`, so outbounds stored before
+/// that check existed cannot reach the core either; `App::generate` reports them.
+pub fn build_filtered(
+    st: &State,
+    d: &Dirs,
+    host: Host,
+    exclude: &HashSet<String>,
+) -> Result<Value> {
     let Host {
         ipv6: host_ipv6,
         ipv6_absent,
@@ -105,7 +117,15 @@ pub fn build_host(st: &State, d: &Dirs, host: Host) -> Result<Value> {
         "off" => false,
         _ => host_ipv6,
     };
-    let nodes = st.all_nodes();
+    let nodes: Vec<_> = st
+        .all_nodes()
+        .into_iter()
+        .filter(|n| !exclude.contains(&n.tag))
+        .filter_map(|mut n| {
+            n.outbound = link::sanitize(&n.outbound).ok()?.0;
+            Some(n)
+        })
+        .collect();
     let no_nodes = nodes.is_empty();
     let tags: Vec<&str> = nodes.iter().map(|n| n.tag.as_str()).collect();
     let mut members = vec![];

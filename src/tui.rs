@@ -10,10 +10,13 @@ use crossterm::{
 };
 use ratatui::{
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Tabs, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Tabs,
+        Wrap,
+    },
     Frame, Terminal,
 };
 use serde_json::Value;
@@ -198,6 +201,7 @@ struct Snapshot {
     status: String,
     selected: String,
     delays: HashMap<String, u32>,
+    skipped: HashMap<String, String>,
 }
 #[derive(Clone)]
 enum InputKind {
@@ -523,6 +527,8 @@ struct Ui {
     status: String,
     selected: String,
     delays: HashMap<String, u32>,
+    /// Nodes left out of config.json because the core rejected them.
+    skipped: HashMap<String, String>,
     testing: Option<Instant>,
     message: String,
     error: bool,
@@ -548,6 +554,7 @@ impl Ui {
             status: "正在读取状态…".into(),
             selected: String::new(),
             delays: HashMap::new(),
+            skipped: HashMap::new(),
             testing: None,
             message: String::new(),
             error: false,
@@ -630,6 +637,7 @@ impl Ui {
                         self.status = snapshot.status;
                         self.selected = snapshot.selected;
                         self.delays = snapshot.delays;
+                        self.skipped = snapshot.skipped;
                     }
                     self.snapshot = None;
                 }
@@ -652,11 +660,13 @@ impl Ui {
                     .unwrap_or_default()
                     .into();
                 let delays = app.node_delays();
+                let skipped = app.skipped_nodes().into_iter().collect();
                 let _ = tx.send(Snapshot {
                     app,
                     status,
                     selected,
                     delays,
+                    skipped,
                 });
             });
             self.snapshot = Some(rx);
@@ -1001,23 +1011,81 @@ impl Ui {
         match self.tab {
             1 => {
                 let s = &self.app.state.subscriptions[index];
-                if compact {
-                    return format!(
-                        "{} · {} 节点 · {}\n更新：{}\n{}",
-                        s.name,
-                        s.nodes.len(),
-                        s.format,
-                        if s.updated_at.is_empty() {
-                            "从未更新"
+                let updated = if s.updated_at.is_empty() {
+                    "从未更新".to_string()
+                } else {
+                    subscription::local_time(&s.updated_at, true)
+                };
+                let usage = s.userinfo.as_ref().filter(|u| u.total > 0).map(|u| {
+                    let used = u.upload + u.download;
+                    format!(
+                        "{} / {}（{}%）",
+                        subscription::human_bytes(used),
+                        subscription::human_bytes(u.total),
+                        used * 100 / u.total
+                    )
+                });
+                let expiry = s
+                    .userinfo
+                    .as_ref()
+                    .and_then(|u| subscription::expiry(u.expire))
+                    .map(|(date, days)| {
+                        if days >= 0 {
+                            format!("{date}（剩 {days} 天）")
                         } else {
-                            &s.updated_at
-                        },
-                        s.url
+                            format!("{date}（已过期）")
+                        }
+                    });
+                let format = if s.format.is_empty() {
+                    "尚未识别"
+                } else {
+                    &s.format
+                };
+                if compact {
+                    let mut text = format!(
+                        "{} · {} 节点 · {format} · 更新 {updated}",
+                        s.name,
+                        s.nodes.len()
                     );
+                    let quota: Vec<String> = [
+                        usage.map(|u| format!("流量 {u}")),
+                        expiry.map(|e| format!("到期 {e}")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    if !quota.is_empty() {
+                        text.push_str(&format!("\n{}", quota.join(" · ")));
+                    }
+                    if let Some(w) = s.warnings.first() {
+                        text.push_str(&format!("\n跳过 {} 项：{w}", s.warnings.len()));
+                    }
+                    text.push_str(&format!("\n{}", s.url));
+                    return text;
                 }
-                format!("{}\n\n格式：{}\n节点：{}\n更新：{}\n\n{}\n\nEnter 更新此订阅 · U 更新全部\nx 删除订阅及其节点", s.name,
-                    if s.format.is_empty() { "尚未识别" } else { &s.format }, s.nodes.len(),
-                    if s.updated_at.is_empty() { "从未更新" } else { &s.updated_at }, s.url)
+                let mut text = format!(
+                    "{}\n\n格式：{format}\n节点：{}\n更新：{updated}",
+                    s.name,
+                    s.nodes.len()
+                );
+                if let Some(u) = usage {
+                    text.push_str(&format!("\n流量：{u}"));
+                }
+                if let Some(e) = expiry {
+                    text.push_str(&format!("\n到期：{e}"));
+                }
+                text.push_str(&format!("\n\n{}", s.url));
+                if !s.warnings.is_empty() {
+                    text.push_str(&format!("\n\n上次更新跳过 {} 项：", s.warnings.len()));
+                    for w in s.warnings.iter().take(5) {
+                        text.push_str(&format!("\n· {w}"));
+                    }
+                    if s.warnings.len() > 5 {
+                        text.push_str("\n· …");
+                    }
+                }
+                text.push_str("\n\nEnter 更新此订阅 · U 更新全部\nx 删除订阅及其节点");
+                text
             }
             2 => {
                 let nodes = self.app.state.all_nodes();
@@ -1055,15 +1123,20 @@ impl Ui {
                     let country = link::country(tag).unwrap_or("未知");
                     let delay = self.delay_text(tag);
                     let name = display_name(tag);
+                    let skipped = self
+                        .skipped
+                        .get(tag.as_str())
+                        .map(|reason| format!("\n状态：未加载到内核（{reason}）"))
+                        .unwrap_or_default();
                     if compact {
                         format!(
-                            "{name} · {}\n地区：{country} · 延迟：{delay}\n服务器：{} · 端口：{}\n来源：{source}",
+                            "{name} · {}\n地区：{country} · 延迟：{delay}\n服务器：{} · 端口：{}\n来源：{source}{skipped}",
                             link::string(&n.outbound, "type"),
                             link::string(&n.outbound, "server"),
                             n.outbound["server_port"]
                         )
                     } else {
-                        format!("{name}\n\n地区：{country}\n延迟：{delay}\n协议：{}\n服务器：{}\n端口：{}\n来源：{source}\n\nEnter / 空格 立即切换 · t 测试全部节点真延迟\n切换结果由运行中内核保存", link::string(&n.outbound, "type"), link::string(&n.outbound, "server"), n.outbound["server_port"])
+                        format!("{name}\n\n地区：{country}\n延迟：{delay}\n协议：{}\n服务器：{}\n端口：{}\n来源：{source}{skipped}\n\nEnter / 空格 立即切换 · t 测试全部节点真延迟\n切换结果由运行中内核保存", link::string(&n.outbound, "type"), link::string(&n.outbound, "server"), n.outbound["server_port"])
                     }
                 } else {
                     format!("自动测速 · auto\n\n由 urltest 每 3 分钟检测节点，容差 50ms，自动选择低延迟出口。\n当前延迟：{}\n\nEnter / 空格 切换到自动选择 · t 立即测速", self.delay_text(tag))
@@ -1121,50 +1194,100 @@ impl Ui {
             _ => String::new(),
         }
     }
+    /// One line: brand, tabs, and on the right the core state and exit.
+    fn draw_header(&self, f: &mut Frame, area: Rect) {
+        let dim = Style::default().fg(Color::DarkGray);
+        let block = Block::default().borders(Borders::BOTTOM).border_style(dim);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let mut status = vec![];
+        if self.dirty {
+            status.push(Span::styled(
+                "配置有改动，按 r 重启生效  ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        if core::running(&self.app.dirs).is_some() {
+            status.push(Span::styled("● 运行中", Style::default().fg(Color::Green)));
+            if !self.selected.is_empty() {
+                status.push(Span::styled(" · 出口 ", dim));
+                status.push(Span::styled(
+                    self.selected.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ));
+            }
+        } else {
+            status.push(Span::styled("○ 未运行", dim));
+        }
+        let status = Line::from(status);
+        let brand = Line::from(vec![
+            Span::styled(
+                " ssb ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" {} ", crate::VERSION), dim),
+        ]);
+        let tabs = Tabs::new(["1 状态", "2 订阅", "3 节点", "4 设置"])
+            .select(self.tab)
+            .highlight_style(
+                Style::default()
+                    .fg(ACCENT)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+            )
+            .divider(" ");
+        // Tabs keep their room; the status text gives way on narrow terminals.
+        const TABS_WIDTH: u16 = 35;
+        let brand_width = brand.width() as u16;
+        let status_width =
+            (status.width() as u16).min(inner.width.saturating_sub(brand_width + TABS_WIDTH));
+        let [brand_area, tabs_area, status_area] = Layout::horizontal([
+            Constraint::Length(brand_width),
+            Constraint::Min(0),
+            Constraint::Length(status_width),
+        ])
+        .areas(inner);
+        f.render_widget(Paragraph::new(brand), brand_area);
+        f.render_widget(tabs, tabs_area);
+        f.render_widget(
+            Paragraph::new(status).alignment(Alignment::Right),
+            status_area,
+        );
+    }
     fn draw(&mut self, f: &mut Frame) {
         let regions = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
+                Constraint::Length(2),
                 Constraint::Min(1),
                 Constraint::Length(3),
             ])
             .split(f.area());
-        let mut title = format!("ssb {}", crate::VERSION);
-        if core::running(&self.app.dirs).is_some() {
-            title.push_str("  ● 运行中");
-            if !self.selected.is_empty() {
-                title.push_str(&format!(" · {}", self.selected));
-            }
-        } else {
-            title.push_str("  ○ 未运行");
-        }
-        if self.dirty {
-            title.push_str("  配置有改动，按 r 重启生效");
-        }
-        f.render_widget(
-            Tabs::new(["1 状态", "2 订阅", "3 节点", "4 设置"])
-                .select(self.tab)
-                .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
-                .block(Block::default().title(title).borders(Borders::ALL)),
-            regions[0],
-        );
+        self.draw_header(f, regions[0]);
         if self.help {
             f.render_widget(
                 Paragraph::new(HELP)
                     .wrap(Wrap { trim: false })
-                    .block(Block::default().title("全部按键").borders(Borders::ALL)),
+                    .block(panel(" 全部按键 ")),
                 regions[1],
             );
         } else if self.tab == 0 {
-            let status_lines = self.status.lines().count() as u16;
+            let status = status_lines(&self.status);
             let areas = Layout::vertical([
-                Constraint::Length(status_lines.min(regions[1].height.saturating_sub(4))),
+                Constraint::Length(
+                    (status.len() as u16 + 1).min(regions[1].height.saturating_sub(4)),
+                ),
                 Constraint::Min(1),
             ])
             .split(regions[1]);
             f.render_widget(
-                Paragraph::new(self.status.as_str()).wrap(Wrap { trim: false }),
+                Paragraph::new(status)
+                    .wrap(Wrap { trim: false })
+                    .block(Block::default().padding(Padding::left(1))),
                 areas[0],
             );
             let logs = core::tail(&self.app.dirs, 500);
@@ -1184,17 +1307,13 @@ impl Ui {
                         } else if line.contains("WARN") {
                             Color::Yellow
                         } else {
-                            Color::Gray
+                            Color::DarkGray
                         }),
                     )
                 })
                 .collect();
             f.render_widget(
-                Paragraph::new(text).block(
-                    Block::default()
-                        .title("日志 · i 下载内核 · j/k 翻日志")
-                        .borders(Borders::ALL),
-                ),
+                Paragraph::new(text).block(panel(" 日志 · i 下载内核 · j/k 翻日志 ")),
                 areas[1],
             );
         } else {
@@ -1215,53 +1334,64 @@ impl Ui {
                 f.render_widget(
                     Paragraph::new(self.details(body.width < 110))
                         .wrap(Wrap { trim: false })
-                        .block(
-                            Block::default()
-                                .title("详情 · sing-box 1.14+")
-                                .borders(Borders::ALL)
-                                .border_style(Style::default().fg(Color::DarkGray)),
-                        ),
+                        .block(panel(" 详情 ")),
                     area,
                 );
             }
             let mut items = vec![];
             match self.tab {
                 1 => {
+                    let dim = Style::default().fg(Color::DarkGray);
                     for s in &self.app.state.subscriptions {
-                        let traffic = s
+                        let mut line = vec![
+                            Span::styled(
+                                s.name.clone(),
+                                Style::default().add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(format!("  {} 节点", s.nodes.len())),
+                        ];
+                        // Before the optional quota fields, which a narrow row cuts off.
+                        if !s.warnings.is_empty() {
+                            line.push(Span::styled(
+                                format!("（跳过 {}）", s.warnings.len()),
+                                Style::default().fg(Color::Yellow),
+                            ));
+                        }
+                        line.push(Span::styled(
+                            format!(
+                                " · {}",
+                                if s.updated_at.is_empty() {
+                                    "从未更新".into()
+                                } else {
+                                    subscription::local_time(&s.updated_at, false)
+                                }
+                            ),
+                            dim,
+                        ));
+                        if let Some(u) = s.userinfo.as_ref().filter(|u| u.total > 0) {
+                            line.push(Span::raw(format!(
+                                " · {} / {}",
+                                subscription::human_bytes(u.upload + u.download),
+                                subscription::human_bytes(u.total)
+                            )));
+                        }
+                        if let Some((date, days)) = s
                             .userinfo
                             .as_ref()
-                            .filter(|u| u.total > 0)
-                            .map(|u| {
-                                let mut t = format!(
-                                    " · 流量 {}/{}",
-                                    subscription::human_bytes(u.upload + u.download),
-                                    subscription::human_bytes(u.total)
-                                );
-                                if let Some(expiry) = chrono::DateTime::from_timestamp(u.expire, 0)
-                                    .filter(|_| u.expire > 0)
-                                {
-                                    t.push_str(&format!(" · 到期 {}", expiry.format("%Y-%m-%d")));
-                                }
-                                t
-                            })
-                            .unwrap_or_default();
-                        items.push(ListItem::new(vec![
-                            Line::from(format!(
-                                "{}  {} 节点 · {}{}",
-                                s.name,
-                                s.nodes.len(),
-                                if s.updated_at.is_empty() {
-                                    "从未更新"
-                                } else {
-                                    &s.updated_at
+                            .and_then(|u| subscription::expiry(u.expire))
+                        {
+                            line.push(Span::styled(
+                                format!(" · 到期 {date}"),
+                                match days {
+                                    ..0 => Style::default().fg(Color::Red),
+                                    0..7 => Style::default().fg(Color::Yellow),
+                                    _ => dim,
                                 },
-                                traffic
-                            )),
-                            Line::styled(
-                                format!("  {}", s.url),
-                                Style::default().fg(Color::DarkGray),
-                            ),
+                            ));
+                        }
+                        items.push(ListItem::new(vec![
+                            Line::from(line),
+                            Line::styled(format!("  {}", s.url), dim),
                         ]));
                     }
                 }
@@ -1299,7 +1429,11 @@ impl Ui {
                                 },
                             ),
                             Span::raw(format!(" {}  ", display_name(&n.tag))),
-                            delay_span(&self.delays, &n.tag, testing),
+                            if self.skipped.contains_key(&n.tag) {
+                                Span::styled("未加载", Style::default().fg(Color::Red))
+                            } else {
+                                delay_span(&self.delays, &n.tag, testing)
+                            },
                             Span::styled(
                                 format!(
                                     "  [{}] {}  {}",
@@ -1314,12 +1448,48 @@ impl Ui {
                 }
                 3 => {
                     let settings = serde_json::to_value(&self.app.state.settings).unwrap();
-                    for row in setting_rows(&self.app) {
-                        let display = setting_display(&settings, row.key);
-                        items.push(ListItem::new(Line::from(vec![
-                            Span::raw(format!("{}  ", row.label)),
-                            Span::styled(display, Style::default().fg(Color::Yellow)),
-                        ])));
+                    let rows = setting_rows(&self.app);
+                    let width = rows
+                        .iter()
+                        .map(|r| Span::raw(r.label).width())
+                        .max()
+                        .unwrap_or_default();
+                    let dim = Style::default().fg(Color::DarkGray);
+                    for row in rows {
+                        let (group, name) = row.label.split_once(" / ").unwrap_or(("", row.label));
+                        let pad = " ".repeat(width - Span::raw(row.label).width());
+                        let mut line = vec![
+                            Span::styled(format!("{group} / "), dim),
+                            Span::raw(format!("{name}{pad}  ")),
+                        ];
+                        if row.options.is_empty() {
+                            line.push(Span::styled(
+                                setting_display(&settings, row.key),
+                                Style::default().fg(Color::Yellow),
+                            ));
+                        } else {
+                            // Every choice is shown; the current one stands out
+                            // even on the highlighted row (REVERSED survives it).
+                            let current = setting_value(&settings, row.key);
+                            for option in row.options.iter().filter(|o| {
+                                row.key != "log_level"
+                                    || **o == current
+                                    || matches!(**o, "debug" | "info" | "warn" | "error")
+                            }) {
+                                let text = format!(" {} ", option_label(row.key, option));
+                                line.push(if *option == current {
+                                    Span::styled(
+                                        text,
+                                        Style::default()
+                                            .fg(Color::Yellow)
+                                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                                    )
+                                } else {
+                                    Span::styled(text, dim)
+                                });
+                            }
+                        }
+                        items.push(ListItem::new(Line::from(line)));
                     }
                 }
                 _ => {}
@@ -1353,7 +1523,7 @@ impl Ui {
                     } else {
                         "没有匹配项，按 / 修改搜索或 Esc 清除筛选"
                     })
-                    .block(Block::default().title(title).borders(Borders::ALL)),
+                    .block(panel(title)),
                     list_area,
                 );
             } else {
@@ -1370,7 +1540,7 @@ impl Ui {
                                 .fg(Color::White)
                                 .add_modifier(Modifier::BOLD),
                         )
-                        .block(Block::default().title(title).borders(Borders::ALL)),
+                        .block(panel(title)),
                     list_area,
                     &mut list_state,
                 );
@@ -1411,7 +1581,11 @@ impl Ui {
                 ),
                 Line::styled(hint, Style::default().fg(Color::DarkGray)),
             ])
-            .block(Block::default().borders(Borders::TOP)),
+            .block(
+                Block::default()
+                    .borders(Borders::TOP)
+                    .border_style(Style::default().fg(Color::DarkGray)),
+            ),
             regions[2],
         );
         if let Some(editor) = &self.editor {
@@ -1429,6 +1603,7 @@ impl Ui {
                         Block::default()
                             .title(editor.label.as_str())
                             .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
                             .border_style(Style::default().fg(ACCENT)),
                     ),
                 area,
@@ -1444,11 +1619,68 @@ impl Ui {
                         Block::default()
                             .title("确认删除")
                             .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
                             .border_style(Style::default().fg(Color::Yellow)),
                     ),
                 area,
             );
         }
+    }
+}
+/// The bordered box every page uses: rounded, with a dim border so the
+/// content, not the frame, carries the colour.
+fn panel<'a>(title: impl Into<Line<'a>>) -> Block<'a> {
+    Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+}
+/// `App::status_text` as aligned `label  value` rows, colouring the states
+/// that need attention.
+fn status_lines(status: &str) -> Vec<Line<'static>> {
+    let rows: Vec<(String, String)> = status
+        .lines()
+        .map(|l| match l.split_once(": ") {
+            Some((k, v)) => (k.to_string(), v.to_string()),
+            None => (String::new(), l.to_string()),
+        })
+        .collect();
+    let width = rows
+        .iter()
+        .map(|(k, _)| Span::raw(k.as_str()).width())
+        .max()
+        .unwrap_or_default();
+    rows.into_iter()
+        .map(|(key, value)| {
+            let pad = " ".repeat(width - Span::raw(key.as_str()).width());
+            let style = if value.starts_with("运行中") || value.starts_with("可达") {
+                Style::default().fg(Color::Green)
+            } else if value.starts_with("不可达") || value.starts_with("未找到") {
+                Style::default().fg(Color::Red)
+            } else if value.starts_with("未运行") || key == "跳过节点" {
+                Style::default().fg(Color::Yellow)
+            } else if key == "当前出口" {
+                Style::default().add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            Line::from(vec![
+                Span::styled(
+                    format!("{key}{pad}  "),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(value, style),
+            ])
+        })
+        .collect()
+}
+/// How one choice of an enumerated setting reads in the settings list.
+fn option_label<'a>(key: &str, option: &'a str) -> &'a str {
+    match (option, key == "dashboard_off") {
+        ("true", false) | ("false", true) => "开",
+        ("false", false) | ("true", true) => "关",
+        _ => option,
     }
 }
 fn popup(area: Rect, height: u16) -> Rect {
@@ -1634,5 +1866,40 @@ mod tests {
             ui.tab = 3;
             terminal.draw(|f| ui.draw(f)).unwrap();
         }
+    }
+    #[test]
+    fn status_aligns_labels_and_settings_show_every_choice() {
+        let lines = status_lines("sing-box: 运行中 (pid 1)\nAPI 服务: 不可达（x）");
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert_eq!(text, ["sing-box  运行中 (pid 1)", "API 服务  不可达（x）"]);
+        assert_eq!(lines[0].spans[1].style.fg, Some(Color::Green));
+        assert_eq!(lines[1].spans[1].style.fg, Some(Color::Red));
+        assert_eq!(option_label("dashboard_off", "false"), "开");
+        assert_eq!(option_label("fakeip", "false"), "关");
+        assert_eq!(option_label("route_mode", "global"), "global");
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut ui = Ui::new(App::open(temp.path()).unwrap());
+        ui.tab = 3;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(140, 35)).unwrap();
+        terminal.draw(|f| ui.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .filter_map(|x| buffer.cell((x, y)).map(|c| c.symbol()))
+                    .collect()
+            })
+            .collect();
+        assert!(rows[0].contains("ssb"));
+        assert!(rows
+            .iter()
+            .any(|r| r.contains(" rule ") && r.contains(" global ")));
+        assert!(rows
+            .iter()
+            .any(|r| r.contains(" auto ") && r.contains(" on ") && r.contains(" off ")));
     }
 }

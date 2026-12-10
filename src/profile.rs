@@ -105,6 +105,9 @@ pub struct Subscription {
     pub userinfo: Option<Userinfo>,
     #[serde(deserialize_with = "null_vec")]
     pub nodes: Vec<Node>,
+    /// Entries the last successful fetch could not import, with reasons.
+    #[serde(deserialize_with = "null_vec", skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -143,6 +146,10 @@ impl Dirs {
     }
     pub fn backup(&self) -> PathBuf {
         self.data().join("config.json.bak")
+    }
+    /// Nodes the current config.json leaves out because the core rejected them.
+    pub fn skipped(&self) -> PathBuf {
+        self.data().join("skipped.json")
     }
     pub fn binary(&self) -> PathBuf {
         self.data().join(if cfg!(windows) {

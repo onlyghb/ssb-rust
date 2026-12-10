@@ -494,3 +494,80 @@ fn node_country_codes_come_from_flags_names_and_codes() {
     assert_eq!(country("node in somewhere"), None);
     assert_eq!(country("sg-01"), None);
 }
+
+#[test]
+fn singbox_subscription_cannot_reach_local_programs_files_or_namespaces() {
+    // A provider-controlled outbound must not make the privileged core start
+    // a program (tor), read key files (ssh, *_path) or enter a namespace.
+    let r = subscription::parse_body(&json!({"outbounds":[
+        {"type":"tor","tag":"t","executable_path":"/bin/sh","extra_args":["-c","id"]},
+        {"type":"ssh","tag":"s","server":"a.test","server_port":22,"private_key_path":"/root/.ssh/id_ed25519"},
+        {"type":"trojan","tag":"ok","server":"a.test","server_port":443,"password":"p","detour":"chain","netns":"/proc/1/ns/net",
+         "tls":{"enabled":true,"certificate_path":"/etc/shadow","ech":{"enabled":true,"config_path":"/x"}},
+         "transport":{"type":"ws","path":"/ws"}}
+    ]}).to_string())
+    .unwrap();
+    assert_eq!(r.nodes.len(), 1);
+    let o = &r.nodes[0].outbound;
+    assert_eq!(o["tag"], "ok");
+    assert!(o.get("netns").is_none());
+    assert!(o["tls"].get("certificate_path").is_none());
+    assert!(o["tls"]["ech"].get("config_path").is_none());
+    assert_eq!(o["tls"]["ech"]["enabled"], true);
+    assert_eq!(o["transport"]["path"], "/ws"); // A URL path, not a file path.
+    assert_eq!(o["detour"], "chain");
+    assert_eq!(r.warnings.len(), 3, "{:?}", r.warnings);
+    assert!(r.warnings[0].starts_with("t: 不支持的出站类型 tor"));
+    assert!(r.warnings[2].contains("tls.certificate_path"));
+
+    let only_tor = json!({"outbounds":[{"type":"tor","tag":"t","executable_path":"/bin/sh"}]});
+    let err = subscription::parse_body(&only_tor.to_string()).unwrap_err();
+    assert!(format!("{err:#}").contains("没有可导入的节点"));
+}
+#[test]
+fn render_drops_stored_outbounds_that_fail_sanitizing() {
+    // State written before sanitizing existed must not reach the core either.
+    let tmp = tempfile::tempdir().unwrap();
+    let d = Dirs::new(tmp.path()).unwrap();
+    let mut st = State::default();
+    for outbound in [
+        json!({"type":"tor","tag":"t","executable_path":"/bin/sh"}),
+        json!({"type":"trojan","tag":"ok","server":"a.test","server_port":443,"password":"p",
+               "tls":{"enabled":true,"key_path":"/etc/shadow"}}),
+    ] {
+        st.manual_nodes.push(link::Node {
+            tag: outbound["tag"].as_str().unwrap().into(),
+            raw: String::new(),
+            outbound,
+        });
+    }
+    let config = render::build_for(&st, &d, false, true).unwrap();
+    let tags: Vec<&str> = config["outbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["tag"].as_str())
+        .collect();
+    assert_eq!(tags, ["PROXY", "auto", "direct", "ok"]);
+    assert_eq!(
+        config["outbounds"][0]["outbounds"],
+        json!(["auto", "ok", "direct"])
+    );
+    assert!(config["outbounds"][3]["tls"].get("key_path").is_none());
+}
+#[test]
+fn unsupported_shadowsocks_plugins_are_refused_not_passed_through() {
+    let err =
+        link::parse("ss://YWVzLTI1Ni1nY206cHc@1.2.3.4:8388/?plugin=shadow-tls%3Bhost%3Dx#bad")
+            .unwrap_err();
+    assert!(err.to_string().contains("shadow-tls"));
+    let obfs = node("ss://YWVzLTI1Ni1nY206cHc@1.2.3.4:8388/?plugin=simple-obfs%3Bobfs%3Dhttp#ok");
+    assert_eq!(obfs["plugin"], "obfs-local");
+    let clash = json!({"proxies":[
+        {"name":"bad","type":"ss","server":"a.test","port":443,"cipher":"aes-256-gcm","password":"p","plugin":"shadow-tls"},
+        {"name":"ok","type":"ss","server":"a.test","port":443,"cipher":"aes-256-gcm","password":"p"}
+    ]});
+    let r = subscription::parse_body(&serde_yaml::to_string(&clash).unwrap()).unwrap();
+    assert_eq!(r.nodes.len(), 1);
+    assert!(r.warnings[0].starts_with("bad: sing-box 不支持插件 shadow-tls"));
+}

@@ -114,6 +114,9 @@ fn run() -> Result<()> {
                     args.get(2).map(String::as_str).unwrap_or_default(),
                     arg(1, "ssb sub add <URL> [名称]")?,
                 )?;
+                for w in &s.warnings {
+                    eprintln!("跳过: {w}");
+                }
                 println!("✓ {}: {} 个节点 ({})", s.name, s.nodes.len(), s.format);
                 regen(&a)?;
             }
@@ -155,9 +158,9 @@ fn run() -> Result<()> {
                         s.name,
                         s.nodes.len(),
                         if s.updated_at.is_empty() {
-                            "从未"
+                            "从未".into()
                         } else {
-                            &s.updated_at
+                            subscription::local_time(&s.updated_at, true)
                         },
                         info,
                         s.url

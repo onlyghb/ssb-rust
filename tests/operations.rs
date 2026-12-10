@@ -296,6 +296,69 @@ fn generation_checks_before_replacing_and_keeps_backup_on_failure() {
         .to_string_lossy()
         .starts_with("config-")));
 }
+#[cfg(unix)]
+#[test]
+fn generation_leaves_out_nodes_the_core_rejects() {
+    let _process_guard = PROCESS_FIXTURE_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = App::open(tmp.path()).unwrap();
+    a.add_nodes("trojan://p@bad.test:443#bad trojan://p@good.test:443#good")
+        .unwrap();
+    // Like sing-box, name the first rejected outbound by its index.
+    fake_core(
+        &mut a,
+        "#!/bin/sh\ngrep -q '\"tag\": \"bad\"' \"$3\" && { echo 'FATAL[0000] initialize outbound[3]: plugin not found: x' >&2; exit 1; }\nexit 0\n",
+    );
+    let warning = a.generate().unwrap();
+    assert_eq!(
+        warning,
+        "已跳过 1 个内核无法加载的节点：bad（plugin not found: x）"
+    );
+    let config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(a.dirs.config()).unwrap()).unwrap();
+    assert_eq!(
+        config["outbounds"][0]["outbounds"],
+        serde_json::json!(["auto", "good", "direct"])
+    );
+    assert_eq!(
+        a.skipped_nodes(),
+        [("bad".to_string(), "plugin not found: x".to_string())]
+    );
+    assert!(a.status_text().contains("跳过节点: 1 个"));
+    assert!(format!("{:#}", a.select_node("bad").unwrap_err()).contains("未加载"));
+
+    // The record follows the installed config: gone once the node is.
+    a.remove_manual("bad").unwrap();
+    assert_eq!(a.generate().unwrap(), "");
+    assert!(a.skipped_nodes().is_empty());
+    assert!(!a.dirs.skipped().exists());
+}
+#[cfg(unix)]
+#[test]
+fn generation_fails_if_every_node_or_a_non_node_part_is_rejected() {
+    let _process_guard = PROCESS_FIXTURE_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut a = App::open(tmp.path()).unwrap();
+    a.add_nodes("trojan://p@bad.test:443#bad").unwrap();
+    std::fs::write(a.dirs.config(), b"original config").unwrap();
+    fake_core(
+        &mut a,
+        "#!/bin/sh\ngrep -q '\"tag\": \"bad\"' \"$3\" && { echo 'FATAL[0000] decode config at x: outbounds[3].transport: unknown transport type: xhttp' >&2; exit 1; }\nexit 0\n",
+    );
+    let error = format!("{:#}", a.generate().unwrap_err());
+    assert!(error.contains("所有节点都无法被内核加载"), "{error}");
+    assert!(error.contains("bad（transport: unknown transport type: xhttp）"));
+    assert_eq!(std::fs::read(a.dirs.config()).unwrap(), b"original config");
+
+    // An error that names no node is not guessed at.
+    a.add_nodes("trojan://p@good.test:443#good").unwrap();
+    fake_core(
+        &mut a,
+        "#!/bin/sh\necho 'FATAL[0000] decode config at x: dns.servers[0]: boom' >&2\nexit 1\n",
+    );
+    assert!(format!("{:#}", a.generate().unwrap_err()).contains("dns.servers[0]: boom"));
+    assert_eq!(std::fs::read(a.dirs.config()).unwrap(), b"original config");
+}
 #[test]
 fn empty_nodes_cannot_start_restart_run_or_select_direct() {
     let tmp = tempfile::tempdir().unwrap();

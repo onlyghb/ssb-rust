@@ -6,12 +6,50 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use fs2::FileExt;
+use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
+
+/// Maps a `sing-box check` failure to the node it names, with the core's
+/// reason. Decode errors read `outbounds[N].field: …`, initialization errors
+/// `initialize outbound[N]: …`; N indexes the rendered outbounds.
+fn rejected_node(config: &Value, message: &str) -> Option<(String, String)> {
+    let (start, marker) = ["outbounds[", "outbound["]
+        .iter()
+        .find_map(|m| message.find(m).map(|i| (i, *m)))?;
+    let rest = &message[start + marker.len()..];
+    let digits = rest.chars().take_while(char::is_ascii_digit).count();
+    let after = rest[digits..].strip_prefix(']')?;
+    let index: usize = rest[..digits].parse().ok()?;
+    let tag = config["outbounds"][index]["tag"].as_str()?;
+    if matches!(tag, "PROXY" | "auto" | "direct") {
+        return None;
+    }
+    let reason = after
+        .trim_start_matches(['.', ':', ' '])
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim();
+    Some((tag.into(), reason.into()))
+}
+fn describe_skipped(skipped: &[(String, String)]) -> String {
+    let mut text = skipped
+        .iter()
+        .take(3)
+        .map(|(tag, reason)| format!("{tag}（{reason}）"))
+        .collect::<Vec<_>>()
+        .join("、");
+    if skipped.len() > 3 {
+        text.push_str(&format!(" 等 {} 个", skipped.len()));
+    }
+    text
+}
 
 #[derive(Clone)]
 pub struct App {
@@ -63,21 +101,62 @@ impl App {
     pub fn save(&self) -> Result<()> {
         self.state.save(&self.dirs)
     }
+    /// Renders, checks with the core and installs config.json. A node the core
+    /// rejects (unknown transport, unsupported plugin, refused outbound type)
+    /// is left out and reported rather than failing the whole configuration;
+    /// the left-out nodes are recorded for `status` and the TUI.
     pub fn generate(&self) -> Result<String> {
-        let config = render::build(&self.state, &self.dirs)?;
+        let host = render::Host::detect();
+        let nodes = self.state.all_nodes();
+        let mut skipped: Vec<(String, String)> = nodes
+            .iter()
+            .filter_map(|n| {
+                let error = link::sanitize(&n.outbound).err()?;
+                Some((n.tag.clone(), error.to_string()))
+            })
+            .collect();
+        let mut exclude: HashSet<String> = skipped.iter().map(|(tag, _)| tag.clone()).collect();
+        let bin = core::locate(&self.dirs, &self.state.settings);
         self.dirs.ensure()?;
-        let mut tmp = tempfile::Builder::new()
-            .prefix("config-")
-            .suffix(".json")
-            .tempfile_in(self.dirs.data())?;
-        let mut bytes = serde_json::to_vec_pretty(&config)?;
-        bytes.push(b'\n');
-        tmp.write_all(&bytes)?;
-        tmp.as_file().sync_all()?;
-        let mut notes = vec![match core::locate(&self.dirs, &self.state.settings) {
-            Ok(bin) => core::check(&bin, tmp.path())?,
-            Err(e) => format!("未找到 sing-box，本次跳过配置校验（{e}）"),
-        }];
+        // One check per rejected node: the core reports only its first error.
+        let (tmp, check) = loop {
+            let config = render::build_filtered(&self.state, &self.dirs, host, &exclude)?;
+            let mut tmp = tempfile::Builder::new()
+                .prefix("config-")
+                .suffix(".json")
+                .tempfile_in(self.dirs.data())?;
+            let mut bytes = serde_json::to_vec_pretty(&config)?;
+            bytes.push(b'\n');
+            tmp.write_all(&bytes)?;
+            tmp.as_file().sync_all()?;
+            let bin = match &bin {
+                Ok(bin) => bin,
+                Err(e) => break (tmp, format!("未找到 sing-box，本次跳过配置校验（{e}）")),
+            };
+            match core::check(bin, tmp.path()) {
+                Ok(warnings) => break (tmp, warnings),
+                Err(error) => match rejected_node(&config, &format!("{error:#}")) {
+                    Some((tag, reason)) if exclude.insert(tag.clone()) => {
+                        skipped.push((tag, reason))
+                    }
+                    _ => return Err(error),
+                },
+            }
+        };
+        if !nodes.is_empty() && exclude.len() >= nodes.len() {
+            bail!(
+                "所有节点都无法被内核加载，已保留原配置：{}",
+                describe_skipped(&skipped)
+            );
+        }
+        let mut notes = vec![check];
+        if !skipped.is_empty() {
+            notes.push(format!(
+                "已跳过 {} 个内核无法加载的节点：{}",
+                skipped.len(),
+                describe_skipped(&skipped)
+            ));
+        }
         notes.retain(|n| !n.is_empty());
         notes.extend(
             self.state
@@ -94,6 +173,20 @@ impl App {
         tmp.persist(self.dirs.config())
             .map_err(|e| e.error)
             .context("替换 config.json 失败，旧配置仍保留在 .bak")?;
+        // Informational only (status, TUI): config.json above is what runs.
+        if skipped.is_empty() {
+            let _ = fs::remove_file(self.dirs.skipped());
+        } else {
+            let record: Vec<Value> = skipped
+                .iter()
+                .map(|(tag, reason)| json!({"tag": tag, "reason": reason}))
+                .collect();
+            let _ = crate::profile::atomic_write(
+                &self.dirs.skipped(),
+                &serde_json::to_vec_pretty(&record)?,
+                false,
+            );
+        }
         if self.state.all_nodes().is_empty() {
             Ok(format!(
                 "没有可用代理节点：已生成阻断配置，请先添加节点或订阅后启动{}",
@@ -180,6 +273,7 @@ impl App {
         s.nodes = result.nodes;
         s.format = result.format;
         s.userinfo = result.userinfo;
+        s.warnings = result.warnings;
         s.updated_at = Utc::now().to_rfc3339();
         Ok(())
     }
@@ -209,10 +303,15 @@ impl App {
                 Ok(()) => {
                     let s = &self.state.subscriptions[i];
                     report.push(format!(
-                        "✓ {}: {} 个节点 ({})",
+                        "✓ {}: {} 个节点 ({}){}",
                         s.name,
                         s.nodes.len(),
-                        s.format
+                        s.format,
+                        if s.warnings.is_empty() {
+                            String::new()
+                        } else {
+                            format!("，跳过 {} 项", s.warnings.len())
+                        }
                     ));
                 }
                 Err(e) => {
@@ -308,6 +407,9 @@ impl App {
     }
     pub fn select_node(&self, tag: &str) -> Result<()> {
         self.require_nodes()?;
+        if let Some((_, reason)) = self.skipped_nodes().into_iter().find(|(t, _)| t == tag) {
+            bail!("节点 {tag} 未加载到内核（{reason}），无法切换");
+        }
         if core::running(&self.dirs).is_none() {
             bail!("sing-box 未运行，请先启动");
         }
@@ -336,6 +438,20 @@ impl App {
         }
         core::locate(&self.dirs, &self.state.settings)
             .and_then(|bin| core::selected(&bin, &self.state.settings))
+            .unwrap_or_default()
+    }
+    /// Nodes the installed config.json leaves out, with the core's reason
+    /// (written by `generate`).
+    pub fn skipped_nodes(&self) -> Vec<(String, String)> {
+        fs::read(self.dirs.skipped())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Vec<Value>>(&bytes).ok())
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|v| (link::string(v, "tag"), link::string(v, "reason")))
+                    .collect()
+            })
             .unwrap_or_default()
     }
     pub fn dashboard_url(&self) -> String {
@@ -377,11 +493,20 @@ impl App {
             self.state.manual_nodes.len(),
             self.state.subscriptions.len()
         ));
+        let skipped = self.skipped_nodes();
+        if !skipped.is_empty() {
+            out.push_str(&format!(
+                "跳过节点: {} 个内核无法加载（{}）\n",
+                skipped.len(),
+                describe_skipped(&skipped)
+            ));
+        }
+        let on = |b: bool| if b { "开" } else { "关" };
         out.push_str(&format!(
-            "路由模式: {}，TUN: {}，FakeIP: {}\n规则集: {}\n工作目录: {}\n",
+            "路由模式: {} · TUN {} · FakeIP {}\n规则集: {}\n工作目录: {}\n",
             s.route_mode,
-            s.tun_enabled,
-            s.fakeip,
+            on(s.tun_enabled),
+            on(s.fakeip),
             render::ruleset_source(s),
             self.dirs.base.display()
         ));

@@ -59,6 +59,7 @@ ssb run-core                   前台运行内核
 - 国内 DNS 填 IP；代理 DNS 支持 IP、域名或 HTTPS DoH URL。
 - IPv6 可选 `auto` / `on` / `off`，未启用时拒绝 IPv6 连接。TUN 开启严格路由（内核以 `ipv6.disable=1` 启动时除外）。
 - 无节点时拒绝启动内核，配置阻断全部连接和 DNS。
+- 内核无法加载的节点（如不支持的传输或插件）会被跳过，不影响其余节点；`status`、节点页会标出原因。sing-box JSON 订阅只导入代理协议出站，并去掉引用本机文件的字段。
 - 规则集默认从 jsDelivr 下载，可改用 GitHub 源或 `https://` 镜像；经镜像下载的内核按 SHA-256 校验。
 - 网页面板：`ssb settings set dashboard_off false`，重启后用 `ssb dashboard` 查看地址和密钥。
 - `gen` 和 `doctor` 会提示未校验证书或未加密的节点、明文订阅、对外监听的 API 等风险。
